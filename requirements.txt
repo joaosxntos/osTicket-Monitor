@@ -1,6 +1,6 @@
 requests>=2.31.0
 beautifulsoup4>=4.12.0
-winotify>=1.1.0
+win11toast>=0.35
 pystray>=0.19.5
 Pillow>=10.0.0
 pyinstaller>=6.0.0

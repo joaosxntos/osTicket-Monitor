@@ -31,7 +31,7 @@ import requests
 from bs4 import BeautifulSoup
 from PIL import Image, ImageDraw
 from pystray import Icon, Menu, MenuItem
-from winotify import Notification, audio
+from win11toast import notify as win11_notify
 
 
 # ─────────────────────────────────────────────
@@ -67,7 +67,7 @@ def load_config() -> dict:
             f"Ficheiro 'config.json' não encontrado em:\n{BASE_PATH}\n\n"
             f"Cria-o com o seguinte conteúdo:\n"
             f'{{\n'
-            f'    "base_url": "https://empresa.supportsystem.com",\n'
+            f'    "base_url": "https://a-tua-url.supportsystem.com",\n'
             f'    "username": "o_teu_utilizador",\n'
             f'    "password": "a_tua_password"\n'
             f'}}'
@@ -140,8 +140,16 @@ class TicketMonitor:
         self.last_check  = None   # datetime
         self.last_count  = 0
         self.status_text = "A iniciar..."
+        self.tray_icon   = None   # definido após criação do Icon
+        self.tray_icon   = None   # preenchido no entry point
 
-    # ── Estado persistente ──────────────────────────────────────────────
+    def _refresh_tray(self):
+        """Força o pystray a reler o status_text no próximo hover/abertura do menu."""
+        try:
+            if self.tray_icon:
+                self.tray_icon.update_menu()
+        except Exception:
+            pass
 
     def _load_state(self) -> set[str]:
         if os.path.exists(STATE_FILE):
@@ -154,6 +162,16 @@ class TicketMonitor:
     def _save_state(self):
         with open(STATE_FILE, "w") as f:
             json.dump(list(self.seen_ids), f)
+
+    # ── Atualização da tray ─────────────────────────────────────────────
+
+    def _refresh_tray(self):
+        """Força o pystray a reler o menu e atualizar o texto de estado."""
+        try:
+            if self.tray_icon:
+                self.tray_icon.update_menu()
+        except Exception:
+            pass
 
     # ── Login ───────────────────────────────────────────────────────────
 
@@ -279,15 +297,15 @@ class TicketMonitor:
         if ticket.date:     lines.append(ticket.date)
 
         try:
-            toast = Notification(
-                app_id="Monitor de Tickets",
+            # win11toast — notificações nativas Windows 11 fiáveis
+            # audio=None porque o som é gerido pelo winsound abaixo
+            win11_notify(
                 title=f"🎫 Novo Ticket #{ticket.number}",
-                msg="\n".join(lines),
+                body="\n".join(lines),
+                on_click=ticket_url,   # ← abre o ticket no browser ao clicar
+                audio=None,
                 duration="long",
-                launch=ticket_url,   # ← abre o ticket no browser ao clicar
             )
-            toast.set_audio(audio.Silent, loop=False)
-            toast.show()
             log.info(f"✅ #{ticket.number} | {ticket.title} | {ticket.user}")
         except Exception as e:
             log.warning(f"Notificação falhou ({e}).")
@@ -342,10 +360,13 @@ class TicketMonitor:
                 else:
                     self.status_text = "⏸ Pausado"
 
+                self._refresh_tray()
+
             except Exception as e:
                 log.error(f"Erro no loop: {e}")
                 consecutive_errors += 1
                 self.status_text = "⚠️ Erro — a tentar reconectar..."
+                self._refresh_tray()
                 if consecutive_errors >= 3:
                     log.warning("Re-login por erros consecutivos...")
                     self.login()
@@ -415,13 +436,19 @@ if __name__ == "__main__":
 
     monitor = TicketMonitor(cfg)
 
-    # Monitor corre em background (daemon — termina automaticamente com a app)
-    threading.Thread(target=monitor.run_loop, daemon=True).start()
-
-    # Tray tem de correr na main thread no Windows
-    Icon(
+    # Cria o ícone antes de arrancar o loop para poder passar a referência
+    tray_icon = Icon(
         name="TicketMonitor",
         icon=create_tray_icon(),
         title="Monitor de Tickets",
         menu=build_menu(monitor, cfg),
-    ).run()
+    )
+
+    # Passa a referência do ícone ao monitor para forçar atualizações do menu
+    monitor.tray_icon = tray_icon
+
+    # Monitor corre em background (daemon — termina automaticamente com a app)
+    threading.Thread(target=monitor.run_loop, daemon=True).start()
+
+    # Tray tem de correr na main thread no Windows
+    tray_icon.run()
