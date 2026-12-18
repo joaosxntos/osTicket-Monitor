@@ -4,6 +4,7 @@ ticket_monitor.py — Monitor de tickets osTicket com ícone na system tray
 - Ícone azul na barra de tarefas (junto ao relógio)
 - Clique direito → menu com estado, pausar, verificar agora, abrir browser, sair
 - Notificações Windows nativas clicáveis (abre o ticket no browser)
+- Avisa também quando um ticket antigo é reaberto (volta à lista)
 - Som de alerta do Windows
 - Credenciais e definições em config.json (nunca no código)
 - Log em ticket_monitor.log (ao lado do .py / .exe)
@@ -151,7 +152,11 @@ class TicketMonitor:
         # Sem ficheiro de estado = primeira execução: a 1.ª verificação
         # só marca os tickets como vistos, sem notificar.
         self.first_run = not os.path.exists(STATE_FILE)
-        self.seen_ids: set[str] = self._load_state()
+        self.seen_ids: set[str] = set()
+        # Tickets presentes na lista na última verificação (None = desconhecido).
+        # Um ticket já visto que volta a aparecer = ticket reaberto.
+        self.prev_present: set[str] | None = None
+        self._load_state()
         self.logged_in = False
 
         # Impede que "Verificar agora" e o loop corram ao mesmo tempo
@@ -164,20 +169,29 @@ class TicketMonitor:
         self.status_text = "A iniciar..."
         self.tray_icon   = None   # preenchido no entry point
 
-    def _load_state(self) -> set[str]:
-        if os.path.exists(STATE_FILE):
-            with open(STATE_FILE) as f:
-                data = json.load(f)
-            log.info(f"Estado carregado: {len(data)} tickets já vistos.")
-            return set(data)
-        return set()
+    def _load_state(self):
+        if not os.path.exists(STATE_FILE):
+            return
+        with open(STATE_FILE) as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            # Formato antigo: só a lista de vistos
+            self.seen_ids = set(data)
+        else:
+            self.seen_ids = set(data.get("seen", []))
+            if data.get("present") is not None:
+                self.prev_present = set(data["present"])
+        log.info(f"Estado carregado: {len(self.seen_ids)} tickets já vistos.")
 
     def _save_state(self):
         # Escreve num ficheiro temporário e só depois substitui,
         # para não corromper o estado se a app for fechada a meio.
         tmp = STATE_FILE + ".tmp"
         with open(tmp, "w") as f:
-            json.dump(sorted(self.seen_ids), f)
+            json.dump({
+                "seen": sorted(self.seen_ids),
+                "present": sorted(self.prev_present) if self.prev_present is not None else None,
+            }, f)
         os.replace(tmp, STATE_FILE)
 
     # ── Atualização da tray ─────────────────────────────────────────────
@@ -320,7 +334,7 @@ class TicketMonitor:
 
     # ── Notificação ─────────────────────────────────────────────────────
 
-    def notify(self, ticket: Ticket):
+    def notify(self, ticket: Ticket, reopened: bool = False):
         ticket_url = f"{self.cfg['base_url']}/scp/tickets.php?id={ticket.id}"
         lines = [ticket.title]
         if ticket.user:     lines.append(f"De: {ticket.user}")
@@ -331,13 +345,16 @@ class TicketMonitor:
             # win11toast — notificações nativas Windows 11 fiáveis
             # audio=None porque o som é gerido pelo winsound abaixo
             win11_notify(
-                title=f"🎫 Novo Ticket #{ticket.number}",
+                title=(f"🔁 Ticket reaberto #{ticket.number}" if reopened
+                       else f"🎫 Novo Ticket #{ticket.number}"),
                 body="\n".join(lines),
                 on_click=ticket_url,   # ← abre o ticket no browser ao clicar
+                app_id="Monitor de Tickets",   # nome no topo da notificação
                 audio=None,
                 duration="long",
             )
-            log.info(f"✅ #{ticket.number} | {ticket.title} | {ticket.user}")
+            tipo = "reaberto" if reopened else "novo"
+            log.info(f"✅ ({tipo}) #{ticket.number} | {ticket.title} | {ticket.user}")
         except Exception as e:
             log.warning(f"Notificação falhou ({e}).")
             print(f"\n🎫 #{ticket.number}: {ticket.title} ({ticket.user})\n   {ticket_url}\n")
@@ -354,6 +371,16 @@ class TicketMonitor:
             self.last_count = len(tickets)
 
             unseen = [t for t in tickets if t.id not in self.seen_ids]
+            current = {t.id for t in tickets}
+
+            # Já vistos, mas não estavam na lista da última verificação
+            reopened = []
+            if self.prev_present is not None:
+                reopened = [t for t in tickets
+                            if t.id in self.seen_ids and t.id not in self.prev_present]
+
+            prios = self.cfg["notify_priorities"]
+            def wanted(t): return not prios or t.priority in prios
 
             if self.first_run:
                 # Primeira execução: não inunda o utilizador com notificações
@@ -361,17 +388,28 @@ class TicketMonitor:
                 self._save_state()
                 self.first_run = False
                 log.info(f"Primeira execução: {len(tickets)} tickets marcados como vistos.")
-            elif unseen:
-                prios = self.cfg["notify_priorities"]
-                to_notify = [t for t in unseen if not prios or t.priority in prios]
-                if to_notify:
-                    log.info(f"🆕 {len(to_notify)} ticket(s) novo(s)!")
-                for t in to_notify:
+            elif unseen or reopened:
+                new_ok = [t for t in unseen if wanted(t)]
+                reopened_ok = [t for t in reopened if wanted(t)]
+                if new_ok:
+                    log.info(f"🆕 {len(new_ok)} ticket(s) novo(s)!")
+                if reopened_ok:
+                    log.info(f"🔁 {len(reopened_ok)} ticket(s) reaberto(s)!")
+                for t in new_ok:
                     self.notify(t)
+                for t in reopened_ok:
+                    self.notify(t, reopened=True)
                 self.seen_ids.update(t.id for t in unseen)
-                self._save_state()
             else:
                 log.info(f"Sem tickets novos. (total: {len(tickets)})")
+
+            # Lista vazia pode ser erro de leitura da página: nesse caso não
+            # esquece quais estavam presentes (evita falsos "reabertos").
+            if tickets and current != self.prev_present:
+                self.prev_present = current
+                self._save_state()
+            elif unseen:
+                self._save_state()
 
             t = self.last_check.strftime("%H:%M")
             self._set_status(
