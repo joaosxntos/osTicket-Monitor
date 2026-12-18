@@ -8,8 +8,10 @@ Monitor automático de novos tickets para osTicket com notificações nativas no
 - Notificação nativa Windows 10/11 ao receber ticket novo
 - Som de alerta do Windows
 - Abre o ticket no browser ao clicar na notificação
-- Verifica novos tickets a cada 2 minutos
-- Re-login automático se a sessão expirar
+- Verifica novos tickets a cada 2 minutos (configurável)
+- Re-login automático se a sessão expirar ou se arrancar sem rede
+- Na primeira execução não notifica os tickets que já existem
+- Log em `ticket_monitor.log`
 - Credenciais seguras em ficheiro local (nunca no repositório)
 
 ## Menu da tray (clique direito no ícone)
@@ -52,6 +54,15 @@ pip install -r requirements.txt
 }
 ```
 
+Opcionalmente, podes acrescentar estas definições (os valores abaixo são os de defeito):
+```json
+    "interval_seconds": 120,
+    "notify_priorities": [],
+    "alert_sound": "default"
+```
+- `notify_priorities` — lista de prioridades a notificar (ex: `["Alta", "Urgente"]`); vazia = todas
+- `alert_sound` — `"default"` (som do Windows), caminho para um `.wav`, ou `null` (sem som)
+
 > ⚠️ O `config.json` está no `.gitignore` — as tuas credenciais nunca são enviadas para o GitHub.
 
 **4. Corre**
@@ -81,13 +92,14 @@ Gera `dist\TicketMonitor.exe`. Partilha esse ficheiro juntamente com um `config.
  ├── README.md
  ├── .gitignore
  ├── config.json         ← credenciais (não está no repositório)
- └── seen_tickets.json   ← criado automaticamente ao correr
+ ├── seen_tickets.json   ← criado automaticamente ao correr
+ └── ticket_monitor.log  ← log, criado automaticamente
 ```
 
 ## Tecnologias
 
 - [requests](https://requests.readthedocs.io) + [BeautifulSoup4](https://www.crummy.com/software/BeautifulSoup/) — scraping
-- [winotify](https://github.com/versa-syahptr/winotify) — notificações Windows nativas
+- [win11toast](https://github.com/GitHub30/win11toast) — notificações Windows nativas
 - [pystray](https://github.com/moses-palmer/pystray) — ícone na system tray
 - [Pillow](https://python-pillow.org) — geração do ícone
 - [PyInstaller](https://pyinstaller.org) — compilação para .exe

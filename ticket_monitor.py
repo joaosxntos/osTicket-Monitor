@@ -5,7 +5,8 @@ ticket_monitor.py — Monitor de tickets osTicket com ícone na system tray
 - Clique direito → menu com estado, pausar, verificar agora, abrir browser, sair
 - Notificações Windows nativas clicáveis (abre o ticket no browser)
 - Som de alerta do Windows
-- Credenciais em config.json (nunca no código)
+- Credenciais e definições em config.json (nunca no código)
+- Log em ticket_monitor.log (ao lado do .py / .exe)
 - Compatível com PyInstaller (.exe)
 
 REQUISITOS:
@@ -21,6 +22,7 @@ import json
 import os
 import sys
 import logging
+from logging.handlers import RotatingFileHandler
 import threading
 import webbrowser
 import winsound
@@ -45,15 +47,23 @@ def _base_path() -> str:
 BASE_PATH   = _base_path()
 CONFIG_FILE = os.path.join(BASE_PATH, "config.json")
 STATE_FILE  = os.path.join(BASE_PATH, "seen_tickets.json")
+LOG_FILE    = os.path.join(BASE_PATH, "ticket_monitor.log")
 
 
 # ─────────────────────────────────────────────
 #  LOGGING
 # ─────────────────────────────────────────────
+# Com --noconsole (.exe) não há consola: o log vai para ficheiro.
+# Roda aos 1 MB e guarda 3 ficheiros antigos.
+_handlers = [RotatingFileHandler(LOG_FILE, maxBytes=1_000_000,
+                                 backupCount=3, encoding="utf-8")]
+if sys.stderr is not None:           # a correr com consola (python ...)
+    _handlers.append(logging.StreamHandler())
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%H:%M:%S",
+    datefmt="%Y-%m-%d %H:%M:%S",
+    handlers=_handlers,
 )
 log = logging.getLogger(__name__)
 
@@ -94,14 +104,15 @@ def load_config() -> dict:
             "password_field": "passwd",
         },
 
+        # Opcionais no config.json (se não existirem, usa estes valores):
         # Intervalo entre verificações em segundos (120 = 2 minutos)
-        "interval_seconds": 120,
+        "interval_seconds": int(creds.get("interval_seconds", 120)),
 
-        # Filtro de prioridade — deixa [] para notificar todas
-        "notify_priorities": [],
+        # Filtro de prioridade — [] para notificar todas
+        "notify_priorities": creds.get("notify_priorities", []),
 
-        # Som: "default" = som do Windows | "path/to/file.wav" | None = sem som
-        "alert_sound": "default",
+        # Som: "default" = som do Windows | "C:/caminho/som.wav" | null = sem som
+        "alert_sound": creds.get("alert_sound", "default"),
     }
 
 
@@ -121,6 +132,10 @@ class Ticket:
     def __eq__(self, o): return isinstance(o, Ticket) and self.id == o.id
 
 
+class FetchError(Exception):
+    """Falha ao obter a lista de tickets (rede, sessão, servidor)."""
+
+
 # ─────────────────────────────────────────────
 #  MONITOR
 # ─────────────────────────────────────────────
@@ -133,23 +148,21 @@ class TicketMonitor:
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/120.0.0.0 Safari/537.36"
         )
+        # Sem ficheiro de estado = primeira execução: a 1.ª verificação
+        # só marca os tickets como vistos, sem notificar.
+        self.first_run = not os.path.exists(STATE_FILE)
         self.seen_ids: set[str] = self._load_state()
+        self.logged_in = False
+
+        # Impede que "Verificar agora" e o loop corram ao mesmo tempo
+        self._lock = threading.Lock()
 
         # Estado partilhado com a tray (atualizado pelo loop)
         self.paused      = False
         self.last_check  = None   # datetime
         self.last_count  = 0
         self.status_text = "A iniciar..."
-        self.tray_icon   = None   # definido após criação do Icon
         self.tray_icon   = None   # preenchido no entry point
-
-    def _refresh_tray(self):
-        """Força o pystray a reler o status_text no próximo hover/abertura do menu."""
-        try:
-            if self.tray_icon:
-                self.tray_icon.update_menu()
-        except Exception:
-            pass
 
     def _load_state(self) -> set[str]:
         if os.path.exists(STATE_FILE):
@@ -160,10 +173,18 @@ class TicketMonitor:
         return set()
 
     def _save_state(self):
-        with open(STATE_FILE, "w") as f:
-            json.dump(list(self.seen_ids), f)
+        # Escreve num ficheiro temporário e só depois substitui,
+        # para não corromper o estado se a app for fechada a meio.
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(sorted(self.seen_ids), f)
+        os.replace(tmp, STATE_FILE)
 
     # ── Atualização da tray ─────────────────────────────────────────────
+
+    def _set_status(self, text: str):
+        self.status_text = text
+        self._refresh_tray()
 
     def _refresh_tray(self):
         """Força o pystray a reler o menu e atualizar o texto de estado."""
@@ -205,38 +226,48 @@ class TicketMonitor:
             resp.raise_for_status()
 
             if "login.php" in resp.url.lower():
-                self.status_text = "❌ Login falhou — verifica o config.json"
+                self.logged_in = False
+                self._set_status("❌ Login falhou — verifica o config.json")
                 log.warning("Login falhou — ainda em login.php.")
                 return False
 
+            self.logged_in = True
             log.info(f"Login bem-sucedido! ({resp.url})")
             return True
 
         except requests.RequestException as e:
-            self.status_text = "❌ Erro de rede"
+            self.logged_in = False
+            self._set_status("❌ Sem ligação ao osTicket — a tentar de novo...")
             log.error(f"Erro de rede no login: {e}")
             return False
 
     # ── Scraping ────────────────────────────────────────────────────────
 
-    def fetch_tickets(self) -> list[Ticket]:
+    def _get_tickets_page(self) -> requests.Response:
         try:
             resp = self.session.get(self.cfg["tickets_url"], timeout=15)
             resp.raise_for_status()
+            return resp
         except requests.RequestException as e:
-            log.error(f"Erro ao obter tickets: {e}")
-            return []
+            raise FetchError(f"Erro ao obter tickets: {e}") from e
+
+    def fetch_tickets(self) -> list[Ticket]:
+        """Devolve a lista de tickets. Lança FetchError se não conseguir."""
+        resp = self._get_tickets_page()
 
         if "login.php" in resp.url:
             log.warning("Sessão expirada — a fazer re-login...")
-            self.login()
-            return []
+            if not self.login():
+                raise FetchError("Re-login falhou.")
+            resp = self._get_tickets_page()
+            if "login.php" in resp.url:
+                raise FetchError("Continua na página de login após re-login.")
 
         soup = BeautifulSoup(resp.text, "html.parser")
         rows = soup.select(self.cfg["selectors"]["ticket_row"])
 
         if not rows:
-            log.warning("Nenhuma linha de ticket encontrada.")
+            log.info("Nenhuma linha de ticket encontrada (fila vazia?).")
             return []
 
         tickets = []
@@ -316,60 +347,63 @@ class TicketMonitor:
     # ── Verificação única ────────────────────────────────────────────────
 
     def check_once(self):
-        tickets = self.fetch_tickets()
-        self.last_check = datetime.now()
-        self.last_count = len(tickets)
+        """Uma verificação. Lança FetchError se não conseguir obter tickets."""
+        with self._lock:
+            tickets = self.fetch_tickets()
+            self.last_check = datetime.now()
+            self.last_count = len(tickets)
 
-        if not tickets:
-            return
+            unseen = [t for t in tickets if t.id not in self.seen_ids]
 
-        new_tickets = []
-        for t in tickets:
-            if t.id not in self.seen_ids:
-                if self.cfg["notify_priorities"] and t.priority not in self.cfg["notify_priorities"]:
-                    self.seen_ids.add(t.id)
-                    continue
-                new_tickets.append(t)
+            if self.first_run:
+                # Primeira execução: não inunda o utilizador com notificações
+                self.seen_ids.update(t.id for t in tickets)
+                self._save_state()
+                self.first_run = False
+                log.info(f"Primeira execução: {len(tickets)} tickets marcados como vistos.")
+            elif unseen:
+                prios = self.cfg["notify_priorities"]
+                to_notify = [t for t in unseen if not prios or t.priority in prios]
+                if to_notify:
+                    log.info(f"🆕 {len(to_notify)} ticket(s) novo(s)!")
+                for t in to_notify:
+                    self.notify(t)
+                self.seen_ids.update(t.id for t in unseen)
+                self._save_state()
+            else:
+                log.info(f"Sem tickets novos. (total: {len(tickets)})")
 
-        if new_tickets:
-            log.info(f"🆕 {len(new_tickets)} ticket(s) novo(s)!")
-            for t in new_tickets:
-                self.notify(t)
-                self.seen_ids.add(t.id)
-            self._save_state()
-        else:
-            log.info(f"Sem tickets novos. (total: {len(tickets)})")
+            t = self.last_check.strftime("%H:%M")
+            self._set_status(
+                f"🟢 A monitorizar  |  último check: {t}  |  {self.last_count} tickets"
+            )
 
     # ── Loop principal (corre em thread separada) ────────────────────────
 
     def run_loop(self):
-        if not self.login():
-            self.status_text = "❌ Login falhou — verifica o config.json"
-            return
-
         consecutive_errors = 0
         while True:
             try:
-                if not self.paused:
-                    self.check_once()
-                    t = self.last_check.strftime("%H:%M") if self.last_check else "--:--"
-                    self.status_text = (
-                        f"🟢 A monitorizar  |  último check: {t}  |  {self.last_count} tickets"
-                    )
-                    consecutive_errors = 0
+                if self.paused:
+                    self._set_status("⏸ Pausado")
+                elif not self.logged_in:
+                    # Sem login (arranque sem rede, password errada, ...):
+                    # tenta de novo no próximo ciclo em vez de desistir.
+                    self.login()
+                    if self.logged_in:
+                        self.check_once()
                 else:
-                    self.status_text = "⏸ Pausado"
-
-                self._refresh_tray()
+                    self.check_once()
+                    consecutive_errors = 0
 
             except Exception as e:
-                log.error(f"Erro no loop: {e}")
                 consecutive_errors += 1
-                self.status_text = "⚠️ Erro — a tentar reconectar..."
-                self._refresh_tray()
+                log.error(f"Erro no loop ({consecutive_errors}x): {e}")
+                self._set_status("⚠️ Erro — a tentar reconectar...")
                 if consecutive_errors >= 3:
                     log.warning("Re-login por erros consecutivos...")
-                    self.login()
+                    self.session.cookies.clear()
+                    self.logged_in = False
                     consecutive_errors = 0
 
             time.sleep(self.cfg["interval_seconds"])
@@ -395,10 +429,18 @@ def build_menu(monitor: TicketMonitor, cfg: dict) -> Menu:
     def toggle_pause(icon, item):
         monitor.paused = not monitor.paused
         log.info("⏸ Pausado." if monitor.paused else "▶ Retomado.")
+        monitor._set_status("⏸ Pausado" if monitor.paused else "▶ A retomar...")
 
     def check_now(icon, item):
-        if not monitor.paused:
-            threading.Thread(target=monitor.check_once, daemon=True).start()
+        if monitor.paused or not monitor.logged_in:
+            return
+        def run():
+            try:
+                monitor.check_once()
+            except Exception as e:
+                log.error(f"Verificar agora falhou: {e}")
+                monitor._set_status("⚠️ Erro na verificação — ver ticket_monitor.log")
+        threading.Thread(target=run, daemon=True).start()
 
     def open_browser(icon, item):
         webbrowser.open(cfg["tickets_url"])

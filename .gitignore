@@ -3,6 +3,10 @@ config.json
 
 # Estado dos tickets vistos
 seen_tickets.json
+seen_tickets.json.tmp
+
+# Log
+ticket_monitor.log*
 
 # PyInstaller — ficheiros gerados pelo build.bat
 dist/
@@ -13,3 +17,6 @@ build/
 __pycache__/
 *.pyc
 *.pyo
+
+# Ambiente virtual
+.venv/
