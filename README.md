@@ -4,7 +4,9 @@ Monitor automático de novos tickets para osTicket com notificações nativas no
 
 ## Funcionalidades
 
-- Ícone discreto na barra de tarefas (junto ao relógio)
+- Ícone discreto na barra de tarefas (junto ao relógio) — azul = OK, vermelho = erro, cinzento = pausa
+- Opção para arrancar automaticamente com o Windows
+- Avisa também quando um ticket antigo é reaberto
 - Notificação nativa Windows 10/11 ao receber ticket novo
 - Som de alerta do Windows
 - Abre o ticket no browser ao clicar na notificação
@@ -22,6 +24,8 @@ Monitor automático de novos tickets para osTicket com notificações nativas no
 ⏸ Pausar
 🔄 Verificar agora
 🌐 Abrir no browser
+─────────────────────────────────────────────────────
+✓ Arrancar com o Windows
 ─────────────────────────────────────────────────────
 ❌ Sair
 ```

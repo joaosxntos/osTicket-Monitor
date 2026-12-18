@@ -5,6 +5,8 @@ ticket_monitor.py — Monitor de tickets osTicket com ícone na system tray
 - Clique direito → menu com estado, pausar, verificar agora, abrir browser, sair
 - Notificações Windows nativas clicáveis (abre o ticket no browser)
 - Avisa também quando um ticket antigo é reaberto (volta à lista)
+- Cor do ícone indica o estado: azul = OK, vermelho = erro, cinzento = pausa
+- Opção "Arrancar com o Windows" no menu
 - Som de alerta do Windows
 - Credenciais e definições em config.json (nunca no código)
 - Log em ticket_monitor.log (ao lado do .py / .exe)
@@ -27,6 +29,7 @@ from logging.handlers import RotatingFileHandler
 import threading
 import webbrowser
 import winsound
+import winreg
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -168,6 +171,7 @@ class TicketMonitor:
         self.last_count  = 0
         self.status_text = "A iniciar..."
         self.tray_icon   = None   # preenchido no entry point
+        self.state       = "ok"   # ok | error | paused — define a cor do ícone
 
     def _load_state(self):
         if not os.path.exists(STATE_FILE):
@@ -196,8 +200,15 @@ class TicketMonitor:
 
     # ── Atualização da tray ─────────────────────────────────────────────
 
-    def _set_status(self, text: str):
+    def _set_status(self, text: str, state: str = "ok"):
         self.status_text = text
+        if state != self.state:
+            self.state = state
+            try:
+                if self.tray_icon:
+                    self.tray_icon.icon = create_tray_icon(state)
+            except Exception:
+                pass
         self._refresh_tray()
 
     def _refresh_tray(self):
@@ -241,7 +252,7 @@ class TicketMonitor:
 
             if "login.php" in resp.url.lower():
                 self.logged_in = False
-                self._set_status("❌ Login falhou — verifica o config.json")
+                self._set_status("❌ Login falhou — verifica o config.json", "error")
                 log.warning("Login falhou — ainda em login.php.")
                 return False
 
@@ -251,7 +262,7 @@ class TicketMonitor:
 
         except requests.RequestException as e:
             self.logged_in = False
-            self._set_status("❌ Sem ligação ao osTicket — a tentar de novo...")
+            self._set_status("❌ Sem ligação ao osTicket — a tentar de novo...", "error")
             log.error(f"Erro de rede no login: {e}")
             return False
 
@@ -423,7 +434,7 @@ class TicketMonitor:
         while True:
             try:
                 if self.paused:
-                    self._set_status("⏸ Pausado")
+                    self._set_status("⏸ Pausado", "paused")
                 elif not self.logged_in:
                     # Sem login (arranque sem rede, password errada, ...):
                     # tenta de novo no próximo ciclo em vez de desistir.
@@ -437,7 +448,7 @@ class TicketMonitor:
             except Exception as e:
                 consecutive_errors += 1
                 log.error(f"Erro no loop ({consecutive_errors}x): {e}")
-                self._set_status("⚠️ Erro — a tentar reconectar...")
+                self._set_status("⚠️ Erro — a tentar reconectar...", "error")
                 if consecutive_errors >= 3:
                     log.warning("Re-login por erros consecutivos...")
                     self.session.cookies.clear()
@@ -448,15 +459,58 @@ class TicketMonitor:
 
 
 # ─────────────────────────────────────────────
-#  ÍCONE DA TRAY — círculo azul com "T" branco
+#  ÍCONE DA TRAY — círculo com "T" branco; cor = estado
 # ─────────────────────────────────────────────
-def create_tray_icon() -> Image.Image:
+ICON_COLORS = {
+    "ok":     (0, 120, 212),    # azul Windows
+    "error":  (209, 52, 56),    # vermelho
+    "paused": (128, 128, 128),  # cinzento
+}
+
+def create_tray_icon(state: str = "ok") -> Image.Image:
     img  = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    draw.ellipse([2, 2, 62, 62], fill=(0, 120, 212))   # azul Windows
+    draw.ellipse([2, 2, 62, 62], fill=ICON_COLORS.get(state, ICON_COLORS["ok"]))
     draw.rectangle([16, 14, 48, 24], fill="white")     # barra horizontal T
     draw.rectangle([26, 14, 38, 52], fill="white")     # barra vertical T
     return img
+
+
+# ─────────────────────────────────────────────
+#  ARRANCAR COM O WINDOWS (HKCU\...\Run, não precisa de admin)
+# ─────────────────────────────────────────────
+RUN_KEY   = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_VALUE = "TicketMonitor"
+
+def _startup_command() -> str:
+    if getattr(sys, "frozen", False):          # .exe
+        return f'"{sys.executable}"'
+    # .py: usa pythonw.exe (sem janela de consola) do mesmo Python/venv
+    exe = sys.executable
+    pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    if os.path.exists(pyw):
+        exe = pyw
+    return f'"{exe}" "{os.path.abspath(__file__)}"'
+
+def is_startup_enabled() -> bool:
+    """True se o arranque automático aponta para ESTA cópia do programa."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, RUN_VALUE)
+        return value == _startup_command()
+    except OSError:
+        return False
+
+def set_startup(enabled: bool):
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                        winreg.KEY_SET_VALUE) as key:
+        if enabled:
+            winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, _startup_command())
+        else:
+            try:
+                winreg.DeleteValue(key, RUN_VALUE)
+            except FileNotFoundError:
+                pass
 
 
 # ─────────────────────────────────────────────
@@ -467,7 +521,8 @@ def build_menu(monitor: TicketMonitor, cfg: dict) -> Menu:
     def toggle_pause(icon, item):
         monitor.paused = not monitor.paused
         log.info("⏸ Pausado." if monitor.paused else "▶ Retomado.")
-        monitor._set_status("⏸ Pausado" if monitor.paused else "▶ A retomar...")
+        monitor._set_status("⏸ Pausado" if monitor.paused else "▶ A retomar...",
+                           "paused" if monitor.paused else "ok")
 
     def check_now(icon, item):
         if monitor.paused or not monitor.logged_in:
@@ -477,8 +532,16 @@ def build_menu(monitor: TicketMonitor, cfg: dict) -> Menu:
                 monitor.check_once()
             except Exception as e:
                 log.error(f"Verificar agora falhou: {e}")
-                monitor._set_status("⚠️ Erro na verificação — ver ticket_monitor.log")
+                monitor._set_status("⚠️ Erro na verificação — ver ticket_monitor.log", "error")
         threading.Thread(target=run, daemon=True).start()
+
+    def toggle_startup(icon, item):
+        try:
+            enable = not is_startup_enabled()
+            set_startup(enable)
+            log.info("Arranque com o Windows " + ("ativado." if enable else "desativado."))
+        except OSError as e:
+            log.error(f"Não foi possível alterar o arranque com o Windows: {e}")
 
     def open_browser(icon, item):
         webbrowser.open(cfg["tickets_url"])
@@ -493,6 +556,9 @@ def build_menu(monitor: TicketMonitor, cfg: dict) -> Menu:
         MenuItem(lambda item: "▶ Retomar" if monitor.paused else "⏸ Pausar", toggle_pause),
         MenuItem("🔄 Verificar agora",  check_now),
         MenuItem("🌐 Abrir no browser", open_browser),
+        Menu.SEPARATOR,
+        MenuItem("Arrancar com o Windows", toggle_startup,
+                 checked=lambda item: is_startup_enabled()),
         Menu.SEPARATOR,
         MenuItem("❌ Sair", quit_app),
     )
